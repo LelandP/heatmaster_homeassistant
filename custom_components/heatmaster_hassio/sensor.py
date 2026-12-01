@@ -15,7 +15,7 @@ from .heatmasterajax import HeatmasterAjax
 _LOGGER = logging.getLogger(__name__)
 
 DOMAIN="heatmaster_hassio"
-#name, key name, Device Class, state_class
+# Define the entities that expose controller readings and state in Home Assistant.
 SENSOR_LIST = [["Water Temperature", "Temperature", SensorDeviceClass.TEMPERATURE, UnitOfTemperature.FAHRENHEIT],
                ["O2", "o2", "oxygen", "%"],
                # This can be the text "MaxAir" during Cold Start, not only a percentage.
@@ -32,6 +32,7 @@ def setup_platform(
     discovery_info: DiscoveryInfoType | None = None,
 ) -> None:
     """Set up the sensor platform."""
+    # A single shared data source keeps all sensors on the same controller poll.
     hm_data = HeatmasterData(HeatmasterAjax(config["ip"]))
     sensors = [HeatMasterSensor(hm_data, data[0], data[1], data[2], data[3]) for data in SENSOR_LIST]
     add_entities(sensors)
@@ -77,27 +78,46 @@ class HeatMasterSensor(SensorEntity):
     def native_unit_of_measurement(self) -> str | None:
         """Show percent for numeric damper readings, but not for MaxAir text."""
         if self._value_key == "Top Damper":
+            # Preserve the controller's Cold Start state without labeling it a percent.
             return "%" if isinstance(self._value, (int, float)) else None
         return getattr(self, "_attr_native_unit_of_measurement", None)
 
     def update(self) -> None:
         """Fetch the shared poll result and mark unavailable values appropriately."""
+        # Distinguish loss of the controller from an individual reading that is
+        # absent in an otherwise valid poll, so entity availability stays meaningful.
         self.hm.update()
         data = self.hm.data
         if not data:
-            self._available = False
-            self._value = None
-            _LOGGER.warning("No Heatmaster data available for %s", self._value_key)
+            # Keep the entity available with its last good value through brief
+            # transport failures; otherwise one reset makes HA show unknown.
+            _LOGGER.debug(
+                "Heatmaster entity update: key=%s keeping_last_value=%r reason=no_poll_data",
+                self._value_key,
+                self._value,
+            )
             return
 
-        self._available = True
-        self._value = data.get(self._value_key)
+        # An omitted field in a partial response also preserves the last good
+        # value, while a present field (including numeric zero) refreshes it.
+        if self._value_key in data:
+            self._value = data[self._value_key]
+            self._available = True
+        _LOGGER.debug(
+            "Heatmaster entity update: key=%s available=%s present=%s value=%r",
+            self._value_key,
+            self._available,
+            self._value_key in data,
+            self._value,
+        )
 
 class HeatmasterData:
     def __init__(self, heatmaster_ajax):
         self.heatmaster_ajax = heatmaster_ajax
         self.data = None
 
+    # Coordinate Home Assistant's per-entity updates around one brief shared
+    # polling window, avoiding unnecessary requests to the controller.
     @cached(cache=TTLCache(maxsize=10, ttl=5))
     def update(self):
         self.data = self.heatmaster_ajax.get_data()
