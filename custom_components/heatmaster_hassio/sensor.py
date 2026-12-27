@@ -23,6 +23,7 @@ SENSOR_LIST = [["Water Temperature", "Temperature", SensorDeviceClass.TEMPERATUR
                ["Bottom Damper", "Bot Damper", "damper_pos", "%"],
                ["Furnace Status", "Status", "status", None],
                ["Boiler Alarm", "Alarm", None, None],
+               ["Boiler Alarm Message", "Alarm Message", None, None],
                ["Boiler Bypass", "Bypass", None, None]]
 
 def setup_platform(

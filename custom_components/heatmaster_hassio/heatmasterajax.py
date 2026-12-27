@@ -1,8 +1,6 @@
 """HTTP client for the Heatmaster LOGO! 8 AJAX interface."""
 from __future__ import annotations
 
-from typing import Any
-
 import binascii
 import logging
 import time
@@ -17,15 +15,57 @@ _LOGGER = logging.getLogger(__name__)
 class HeatmasterAjax:
     """Communicate with the Heatmaster LOGO! 8 controller over HTTP."""
 
-    # Keep the controller's screen state aligned with each poll; otherwise a
-    # status transition can produce a valid response with no readings.
+    # Message-ID guesses used only until the controller reports its real current
+    # message ID (<msg id=...>); the reported ID always wins. On this controller
+    # Cold Start is message 21, not 14.
     _STATUS_MESSAGE_IDS = {0: 0, 1: 1, 2: 14}
     _STATUS_LABELS = {0: "Heating", 1: "Idle", 2: "Cold Start"}
     _RETRY_DELAYS = (1, 2)
     # Recover from brief controller-side socket resets without failing an HA poll.
     _REQUEST_RETRY_DELAYS = (1,)
-    _READING_RETRY_DELAY = 1
     _REQUEST_TIMEOUT = (3, 5)
+    # After the displayed message changes, LOGO! serves it in stages across
+    # repeated requests for the same ID: text rows 0-2 (type='s'), text rows 3-5,
+    # value positions (sometimes twice), then values. Its own web page makes the
+    # same follow-up requests; once values flow, every request returns them.
+    _FRAME_REQUEST_DELAY = 0.5
+    # Bypass and alarm are notice screens (bypass: message 3, "* BY-PASS *" /
+    # "DOOR IS" / "OPEN"; alarm: message 9, "*ALARM*" / "BY-PASS OPEN" /
+    # "OVER-TIME" / "SHUT-DOWN"). The controller always serves whichever screen
+    # it is showing, whatever ID is requested.
+    # With the bypass open the screens swap on a fixed ~6 s cycle (about 3 s
+    # each). HA polls every 30 s, a multiple of that cycle, so a poll that
+    # stopped at the first readings would always land on the same screen. Each
+    # poll therefore watches one full cycle before it finishes.
+    _CYCLE_WATCH_SECONDS = 7
+    _MAX_POLL_REQUESTS = 16
+    # A notice stays On until it has not been seen for longer than one poll
+    # interval, so a single missed cycle does not flip it Off.
+    _NOTICE_HOLD_SECONDS = 45
+    # Readings are matched to the text on their display row, because the value
+    # index differs per screen (in Cold Start value 2 is on the "Bot Air %" row).
+    _ROW_LABEL_KEYS = (
+        ("water", "Temperature"),
+        ("oxygen", "o2"),
+        ("top air", "Top Damper"),
+        ("bot air", "Bot Damper"),
+    )
+    # Fallback when a value's row is known but that row's text was not delivered
+    # (the controller sometimes skips the frame with text rows 3-5). Matches the
+    # observed screen layout: Water row 2, Oxygen 3, Top Air 4, Bot Air 5.
+    _DEFAULT_KEY_BY_ROW = {
+        2: "Temperature",
+        3: "o2",
+        4: "Top Damper",
+        5: "Bot Damper",
+    }
+    # Last resort when the value positions haven't been received either.
+    _DEFAULT_KEY_BY_ID = {
+        "0": "Temperature",
+        "1": "o2",
+        "2": "Top Damper",
+        "3": "Bot Damper",
+    }
 
     def __init__(
         self,
@@ -42,7 +82,20 @@ class HeatmasterAjax:
         self.status = 1
         self.bypass = "Off"
         self.alarm = "Off"
+        self.alarm_message = "None"
+        # time.monotonic() of the last frame showing each notice screen.
+        self._bypass_seen_at: float | None = None
+        self._alarm_seen_at: float | None = None
+        # What the current message shows. Only its first frame carries the text,
+        # so these persist across the message's later (text-less) frames.
+        self._screen_shows_bypass = False
+        self._screen_shows_alarm = False
         self.auth_cookie: dict[str, str] | None = None
+        # Current message as reported by the controller, and its layout so far:
+        # display row -> text, and value id -> display row.
+        self._message_id: int | None = None
+        self._row_text: dict[int, str] = {}
+        self._param_row: dict[str, int] = {}
         self._session = requests.Session()
         # Keep accepting the old argument so existing callers remain compatible.
         self._no_login = no_login
@@ -101,50 +154,79 @@ class HeatmasterAjax:
         password_string = f"{self.password}+{server_key}"
         return binascii.crc32(password_string.encode("utf-8")) ^ server_key
 
-    def _set_status(self, status_text: list[Any]) -> bool:
-        """Update primary status and separately track alarm and bypass overlays."""
-        # Alarm/bypass text can overlay the operating screen, so preserve the
-        # last known primary status unless a recognized operating label appears.
+    @property
+    def _on_notice_screen(self) -> bool:
+        """True while the current message is a bypass or alarm notice screen."""
+        return self._screen_shows_bypass or self._screen_shows_alarm
+
+    def _set_status(self, row_text: dict[int, str]) -> bool:
+        """Update primary status and note whether this is a notice screen."""
+        # row_text is the whole screen gathered so far, because the controller
+        # delivers its text rows across more than one frame. Notice screens never
+        # change the operating status, which picks the next screen to request.
         previous_status = self.status
-        status_label = ""
-        bypass_label = ""
-        # Treat alarm and bypass as overlays so they do not erase the operating
-        # state needed to choose the next controller screen.
-        for item in status_text:
-            item_id = item.getAttribute("id")
-            value = item.getAttribute("v").strip()
-            if "BYPASS" in value.upper() or "BY-PASS" in value.upper():
-                bypass_label = value
-            if item_id == "1":
-                status_label = value
+        status_label = row_text.get(1, "")
+        texts = [value for _, value in sorted(row_text.items()) if value]
+        self._screen_shows_bypass = any(
+            "BYPASS" in value.upper() or "BY-PASS" in value.upper() for value in texts
+        )
+        self._screen_shows_alarm = "ALARM" in status_label.upper()
+        if self._screen_shows_alarm:
+            # The alarm reason is the screen's other text rows, for example
+            # "BY-PASS OPEN, OVER-TIME, SHUT-DOWN".
+            reason = [value for value in texts if "ALARM" not in value.upper()]
+            self.alarm_message = ", ".join(reason) or "Alarm"
 
         if "Heating" in status_label:
             self.status = 0
-            self.alarm = "Off"
         elif "Idle" in status_label:
             self.status = 1
-            self.alarm = "Off"
         elif "Cold" in status_label:
             self.status = 2
-            self.alarm = "Off"
-        elif "ALARM" in status_label.upper():
-            self.alarm = "On"
-        elif status_label:
+        elif status_label and not self._on_notice_screen:
             _LOGGER.warning("Unrecognized Heatmaster status label: %r", status_label)
-
-        self.bypass = "On" if bypass_label else "Off"
 
         if self.status != previous_status:
             _LOGGER.info("Heatmaster status changed to %s", self._STATUS_LABELS[self.status])
-        if self.alarm == "On":
-            _LOGGER.warning("Heatmaster alarm is active; primary status remains %s", self._STATUS_LABELS[self.status])
         return self.status != previous_status
 
+    def _refresh_notices(self) -> None:
+        """Hold bypass/alarm On while their screens keep appearing."""
+        # Called for every frame: a steady alarm screen sends its text only once,
+        # so each later frame of the same notice message also counts as seen.
+        now = time.monotonic()
+        if self._screen_shows_alarm:
+            self._alarm_seen_at = now
+        if self._screen_shows_bypass:
+            self._bypass_seen_at = now
+
+        previous_alarm, previous_bypass = self.alarm, self.bypass
+        self.alarm = "On" if self._notice_active(self._alarm_seen_at, now) else "Off"
+        self.bypass = "On" if self._notice_active(self._bypass_seen_at, now) else "Off"
+        if self.alarm == "Off":
+            self.alarm_message = "None"
+
+        if self.bypass != previous_bypass:
+            _LOGGER.info("Heatmaster bypass is now %s", self.bypass)
+        if self.alarm != previous_alarm:
+            if self.alarm == "On":
+                _LOGGER.warning("Heatmaster alarm: %s", self.alarm_message)
+            else:
+                _LOGGER.info("Heatmaster alarm cleared")
+
+    def _notice_active(self, seen_at: float | None, now: float) -> bool:
+        """Return True if a notice screen was seen within the hold period."""
+        return seen_at is not None and now - seen_at < self._NOTICE_HOLD_SECONDS
+
     def _fetch_raw_data(self) -> str:
-        """Fetch the message associated with the controller's current status."""
+        """Fetch one frame of the screen the controller is showing."""
         # LOGO! can reset a connection while still reachable; retry only transient
         # transport failures and let HTTP/protocol errors follow their own paths.
-        message_id = self._STATUS_MESSAGE_IDS[self.status]
+        message_id = (
+            self._message_id
+            if self._message_id is not None
+            else self._STATUS_MESSAGE_IDS[self.status]
+        )
         for attempt in range(len(self._REQUEST_RETRY_DELAYS) + 1):
             try:
                 response = self._session.post(
@@ -199,10 +281,25 @@ class HeatmasterAjax:
 
         return payload
 
+    def _key_for_param(self, param_id: str) -> str | None:
+        """Return the reading name for a value, using the text on its display row."""
+        row = self._param_row.get(param_id)
+        if row is not None:
+            label = self._row_text.get(row, "").lower()
+            for fragment, key in self._ROW_LABEL_KEYS:
+                if fragment in label:
+                    return key
+            if label:
+                # The layout is known and this row is not a reading we expose.
+                return None
+            return self._DEFAULT_KEY_BY_ROW.get(row)
+        return self._DEFAULT_KEY_BY_ID.get(param_id)
+
     def _parse_payload(self, payload: str) -> tuple[dict[str, str | float], bool]:
-        """Parse a message by XML attribute names and tolerate incomplete data."""
-        # Responses can describe a screen transition instead of providing
-        # readings; callers need to know when a second poll is required.
+        """Parse one frame; return (fields, True if the frame carried readings)."""
+        # A frame may hold only text rows or only value positions, because the
+        # controller delivers a new screen in stages; only frames with values
+        # count as readings.
         if not payload or not payload.strip():
             _LOGGER.warning("Heatmaster returned an empty AJAX response")
             return {}, False
@@ -212,120 +309,130 @@ class HeatmasterAjax:
             _LOGGER.warning("Heatmaster returned malformed XML: %s", err)
             return {}, False
 
-        response: dict[str, str | float] = {"Status": self._STATUS_LABELS[self.status]}
-        # Screen transitions update the state for the next request; they are not
-        # sensor samples and must not be treated as current readings.
-        status_tags = document.getElementsByTagName("t")
-        if status_tags:
-            labels = [
-                {"id": item.getAttribute("id"), "v": item.getAttribute("v").strip()}
-                for item in status_tags
-            ]
-            previous_status = self.status
-            status_changed = self._set_status(status_tags)
+        root = document.documentElement
+        try:
+            reported_id = int(root.getAttribute("id"))
+        except ValueError:
+            reported_id = -1
+        if reported_id >= 0 and reported_id != self._message_id:
+            # A different screen: the previous screen's layout no longer applies.
             _LOGGER.debug(
-                "Heatmaster status-only payload: labels=%s old_status=%s new_status=%s changed=%s",
-                labels,
+                "Heatmaster message id changed: %s -> %s", self._message_id, reported_id
+            )
+            self._message_id = reported_id
+            self._row_text = {}
+            self._param_row = {}
+            self._screen_shows_bypass = False
+            self._screen_shows_alarm = False
+
+        status_changed = False
+        text_rows = document.getElementsByTagName("t")
+        for item in text_rows:
+            try:
+                self._row_text[int(item.getAttribute("id"))] = item.getAttribute("v").strip()
+            except ValueError:
+                continue
+        if text_rows:
+            previous_status = self.status
+            status_changed = self._set_status(self._row_text)
+            _LOGGER.debug(
+                "Heatmaster screen text: rows=%s old_status=%s new_status=%s changed=%s",
+                self._row_text,
                 self._STATUS_LABELS[previous_status],
                 self._STATUS_LABELS[self.status],
                 status_changed,
             )
-            response["Status"] = self._STATUS_LABELS[self.status]
-            response["Alarm"] = self.alarm
-            response["Bypass"] = self.bypass
-            if self.status == 2:
-                # Owner confirmed the top damper reads MaxAir during Cold Start.
-                response["Top Damper"] = "MaxAir"
-            return response, status_changed
 
-        key_by_id = {
-            "0": "Temperature",
-            "1": "o2",
-            "2": "Top Damper",
-            "3": "Bot Damper",
-        }
-        raw_readings = {
-            item.getAttribute("id"): item.getAttribute("v").strip()
-            for item in document.getElementsByTagName("p")
-        }
-        _LOGGER.debug(
-            "Heatmaster reading fields: status=%s raw_by_id=%s",
-            self._STATUS_LABELS[self.status],
-            raw_readings,
-        )
+        response: dict[str, str | float] = {"Status": self._STATUS_LABELS[self.status]}
+        has_values = False
+        raw_readings: dict[str, str] = {}
         for item in document.getElementsByTagName("p"):
-            item_id = item.getAttribute("id")
+            param_id = item.getAttribute("id")
+            if item.hasAttribute("y"):
+                try:
+                    self._param_row[param_id] = int(item.getAttribute("y"))
+                except ValueError:
+                    pass
+            if not item.hasAttribute("v"):
+                continue
+            has_values = True
             value = item.getAttribute("v").strip()
+            raw_readings[param_id] = value
+            key = self._key_for_param(param_id)
             # Omit unavailable values rather than exposing a misleading numeric state.
-            if item_id not in key_by_id or not value or value.lower() == "n":
+            if key is None or not value or value.lower() == "n":
                 continue
             try:
-                response[key_by_id[item_id]] = float(value)
+                response[key] = float(value)
             except ValueError:
                 _LOGGER.warning(
-                    "Ignoring non-numeric Heatmaster p id=%s value %r",
-                    item_id,
-                    value,
+                    "Ignoring non-numeric Heatmaster p id=%s value %r", param_id, value
                 )
+        if has_values:
+            _LOGGER.debug(
+                "Heatmaster readings: status=%s raw_by_id=%s rows_by_id=%s",
+                self._STATUS_LABELS[self.status],
+                raw_readings,
+                self._param_row,
+            )
 
+        self._refresh_notices()
         response["Alarm"] = self.alarm
+        response["Alarm Message"] = self.alarm_message
         response["Bypass"] = self.bypass
         if self.status == 2:
+            # Owner confirmed the top damper reads MaxAir during Cold Start; the
+            # controller shows it as text ("Top Air % MaxAir"), not a value.
             response["Top Damper"] = "MaxAir"
-        return response, False
+        if status_changed:
+            _LOGGER.debug("Heatmaster status changed in this frame")
+        return response, has_values
 
     def get_data(self) -> dict[str, str | float] | None:
         """Fetch status and readings; failures return None rather than aborting HA."""
         try:
-            payload = self._fetch_authenticated_data()
-            if payload is None:
-                return None
-
-            response, status_changed = self._parse_payload(payload)
-            if not response:
-                return None
-
-            if status_changed:
-                # Transition replies contain only screen labels; fetch once using
-                # the new message ID so this poll returns the current screen.
+            response: dict[str, str | float] = {}
+            has_values = False
+            saw_notice = False
+            started = time.monotonic()
+            for attempt in range(self._MAX_POLL_REQUESTS):
+                if attempt:
+                    time.sleep(self._FRAME_REQUEST_DELAY)
                 payload = self._fetch_authenticated_data()
                 if payload is None:
-                    return response
-                refreshed, _ = self._parse_payload(payload)
-                if refreshed:
-                    response.update(refreshed)
+                    break
+                frame, frame_has_values = self._parse_payload(payload)
+                response.update(frame)
+                has_values = has_values or frame_has_values
+                saw_notice = saw_notice or self._on_notice_screen
+                if has_values and saw_notice:
+                    break
+                if time.monotonic() - started >= self._CYCLE_WATCH_SECONDS and (
+                    has_values or saw_notice
+                ):
+                    # One full cycle seen; waiting longer shows nothing new.
+                    break
+
+            if not response:
+                return None
+            if not has_values and not saw_notice:
+                # Status text alone is still worth publishing; sensors without a
+                # reading keep their last value until values arrive. Notice
+                # screens (bypass, alarm) never carry readings.
+                _LOGGER.warning(
+                    "Heatmaster sent no readings after %s requests (message %s)",
+                    attempt + 1,
+                    self._message_id,
+                )
 
             reading_keys = ("Temperature", "o2", "Top Damper", "Bot Damper")
-            missing_readings = [key for key in reading_keys if key not in response]
             _LOGGER.debug(
-                "Heatmaster poll result: status=%s keys=%s missing=%s",
+                "Heatmaster poll result: status=%s message=%s keys=%s missing=%s",
                 response.get("Status"),
+                self._message_id,
                 sorted(response),
-                missing_readings,
+                [key for key in reading_keys if key not in response],
             )
-            has_numeric_reading = any(
-                isinstance(response.get(key), (int, float)) for key in reading_keys
-            )
-            has_cold_start_marker = (
-                self.status == 2 and response.get("Top Damper") == "MaxAir"
-            )
-            if not has_numeric_reading and not has_cold_start_marker:
-                # Empty numeric fields can be transient; MaxAir itself is a
-                # valid Cold Start indication and should not trigger a retry.
-                _LOGGER.warning("Heatmaster returned no numeric readings; retrying once")
-                time.sleep(self._READING_RETRY_DELAY)
-                payload = self._fetch_authenticated_data()
-                if payload is not None:
-                    retried, status_changed = self._parse_payload(payload)
-                    if status_changed:
-                        payload = self._fetch_authenticated_data()
-                        if payload is not None:
-                            refreshed, _ = self._parse_payload(payload)
-                            retried.update(refreshed)
-                    if retried:
-                        response.update(retried)
-
-            _LOGGER.debug("Polled Heatmaster data: %s", response)
             return response
         except requests.exceptions.RequestException as err:
             _LOGGER.warning("Unable to fetch Heatmaster at %s: %s", self.ip_address, err)
