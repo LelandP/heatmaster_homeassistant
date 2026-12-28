@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import binascii
 import logging
+import re
 import time
 from xml.dom.minidom import Element, parseString
 from xml.parsers.expat import ExpatError
@@ -42,6 +43,12 @@ class HeatmasterAjax:
     # A notice stays On until it has not been seen for longer than one poll
     # interval, so a single missed cycle does not flip it Off.
     _NOTICE_HOLD_SECONDS = 45
+    # While the dampers open on a timer between burns, the operating screen
+    # alternates with message 8: "TIMER CYCLE" / "OFF IN" / countdown. LOGO!
+    # shows the countdown in its own time format: "02:53m" is minutes:seconds,
+    # "01:30h" hours:minutes and "12:50s" seconds:hundredths.
+    _COUNTDOWN_FORMAT = re.compile(r"(\d+):(\d+)\s*([hms])", re.IGNORECASE)
+    _COUNTDOWN_UNIT_SECONDS = {"h": (3600, 60), "m": (60, 1), "s": (1, 0.01)}
     # Readings are matched to the text on their display row, because the value
     # index differs per screen (in Cold Start value 2 is on the "Bot Air %" row).
     _ROW_LABEL_KEYS = (
@@ -90,6 +97,12 @@ class HeatmasterAjax:
         # so these persist across the message's later (text-less) frames.
         self._screen_shows_bypass = False
         self._screen_shows_alarm = False
+        self._screen_shows_timer = False
+        self.timer_cycle = "Off"
+        self.timer_remaining = 0
+        self._timer_seen_at: float | None = None
+        # time.monotonic() at which the last countdown reaches zero.
+        self._timer_ends_at: float | None = None
         self.auth_cookie: dict[str, str] | None = None
         # Current message as reported by the controller, and its layout so far:
         # display row -> text, and value id -> display row.
@@ -171,6 +184,7 @@ class HeatmasterAjax:
             "BYPASS" in value.upper() or "BY-PASS" in value.upper() for value in texts
         )
         self._screen_shows_alarm = "ALARM" in status_label.upper()
+        self._screen_shows_timer = "TIMER CYCLE" in status_label.upper()
         if self._screen_shows_alarm:
             # The alarm reason is the screen's other text rows, for example
             # "BY-PASS OPEN, OVER-TIME, SHUT-DOWN".
@@ -183,7 +197,11 @@ class HeatmasterAjax:
             self.status = 1
         elif "Cold" in status_label:
             self.status = 2
-        elif status_label and not self._on_notice_screen:
+        elif (
+            status_label
+            and not self._on_notice_screen
+            and not self._screen_shows_timer
+        ):
             _LOGGER.warning("Unrecognized Heatmaster status label: %r", status_label)
 
         if self.status != previous_status:
@@ -213,6 +231,41 @@ class HeatmasterAjax:
                 _LOGGER.warning("Heatmaster alarm: %s", self.alarm_message)
             else:
                 _LOGGER.info("Heatmaster alarm cleared")
+
+    def _refresh_timer(self, screen_appeared: bool) -> None:
+        """Track the timer cycle from its screen and countdown."""
+        now = time.monotonic()
+        if self._screen_shows_timer:
+            self._timer_seen_at = now
+            if (
+                screen_appeared
+                and self._timer_ends_at is not None
+                and self._timer_ends_at <= now
+            ):
+                # The screen is back after its countdown ran out: a new cycle.
+                self._timer_ends_at = None
+
+        # The countdown ends the cycle on time; the hold period only covers a
+        # cycle whose countdown was never received.
+        counting = self._timer_ends_at is None or now < self._timer_ends_at
+        previous_timer = self.timer_cycle
+        if counting and self._notice_active(self._timer_seen_at, now):
+            self.timer_cycle = "On"
+            if self._timer_ends_at is not None:
+                self.timer_remaining = round(self._timer_ends_at - now)
+        else:
+            self.timer_cycle = "Off"
+            self.timer_remaining = 0
+        if self.timer_cycle != previous_timer:
+            _LOGGER.info("Heatmaster timer cycle is now %s", self.timer_cycle)
+
+    def _parse_countdown(self, value: str) -> float | None:
+        """Convert a LOGO! time value such as "02:53m" to seconds."""
+        match = self._COUNTDOWN_FORMAT.fullmatch(value)
+        if match is None:
+            return None
+        major, minor = self._COUNTDOWN_UNIT_SECONDS[match[3].lower()]
+        return int(match[1]) * major + int(match[2]) * minor
 
     def _notice_active(self, seen_at: float | None, now: float) -> bool:
         """Return True if a notice screen was seen within the hold period."""
@@ -324,6 +377,7 @@ class HeatmasterAjax:
             self._param_row = {}
             self._screen_shows_bypass = False
             self._screen_shows_alarm = False
+            self._screen_shows_timer = False
 
         status_changed = False
         text_rows = document.getElementsByTagName("t")
@@ -355,9 +409,18 @@ class HeatmasterAjax:
                     pass
             if not item.hasAttribute("v"):
                 continue
-            has_values = True
             value = item.getAttribute("v").strip()
             raw_readings[param_id] = value
+            if self._screen_shows_timer:
+                # The countdown sits on the row used for Oxygen on the operating
+                # screen, and is not a boiler reading.
+                remaining = self._parse_countdown(value)
+                if remaining is None:
+                    _LOGGER.debug("Unrecognized Heatmaster countdown %r", value)
+                else:
+                    self._timer_ends_at = time.monotonic() + remaining
+                continue
+            has_values = True
             key = self._key_for_param(param_id)
             # Omit unavailable values rather than exposing a misleading numeric state.
             if key is None or not value or value.lower() == "n":
@@ -368,7 +431,7 @@ class HeatmasterAjax:
                 _LOGGER.warning(
                     "Ignoring non-numeric Heatmaster p id=%s value %r", param_id, value
                 )
-        if has_values:
+        if raw_readings:
             _LOGGER.debug(
                 "Heatmaster readings: status=%s raw_by_id=%s rows_by_id=%s",
                 self._STATUS_LABELS[self.status],
@@ -380,6 +443,9 @@ class HeatmasterAjax:
         response["Alarm"] = self.alarm
         response["Alarm Message"] = self.alarm_message
         response["Bypass"] = self.bypass
+        self._refresh_timer(screen_appeared=bool(text_rows))
+        response["Timer Cycle"] = self.timer_cycle
+        response["Timer Remaining"] = self.timer_remaining
         if self.status == 2:
             # Owner confirmed the top damper reads MaxAir during Cold Start; the
             # controller shows it as text ("Top Air % MaxAir"), not a value.
@@ -394,6 +460,7 @@ class HeatmasterAjax:
             response: dict[str, str | float] = {}
             has_values = False
             saw_notice = False
+            saw_timer = False
             started = time.monotonic()
             for attempt in range(self._MAX_POLL_REQUESTS):
                 if attempt:
@@ -405,20 +472,23 @@ class HeatmasterAjax:
                 response.update(frame)
                 has_values = has_values or frame_has_values
                 saw_notice = saw_notice or self._on_notice_screen
+                # The timer screen does not end the poll early, because the
+                # bypass can be opened while a timer cycle is running.
+                saw_timer = saw_timer or self._screen_shows_timer
                 if has_values and saw_notice:
                     break
                 if time.monotonic() - started >= self._CYCLE_WATCH_SECONDS and (
-                    has_values or saw_notice
+                    has_values or saw_notice or saw_timer
                 ):
                     # One full cycle seen; waiting longer shows nothing new.
                     break
 
             if not response:
                 return None
-            if not has_values and not saw_notice:
+            if not has_values and not saw_notice and not saw_timer:
                 # Status text alone is still worth publishing; sensors without a
                 # reading keep their last value until values arrive. Notice
-                # screens (bypass, alarm) never carry readings.
+                # screens (bypass, alarm) and the timer screen never carry readings.
                 _LOGGER.warning(
                     "Heatmaster sent no readings after %s requests (message %s)",
                     attempt + 1,

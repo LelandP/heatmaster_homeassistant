@@ -5,7 +5,7 @@ import logging
 
 from cachetools import TTLCache, cached
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
-from homeassistant.const import UnitOfTemperature
+from homeassistant.const import UnitOfTemperature, UnitOfTime
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
@@ -24,7 +24,9 @@ SENSOR_LIST = [["Water Temperature", "Temperature", SensorDeviceClass.TEMPERATUR
                ["Furnace Status", "Status", "status", None],
                ["Boiler Alarm", "Alarm", None, None],
                ["Boiler Alarm Message", "Alarm Message", None, None],
-               ["Boiler Bypass", "Bypass", None, None]]
+               ["Boiler Bypass", "Bypass", None, None],
+               ["Boiler Timer Cycle", "Timer Cycle", None, None],
+               ["Boiler Timer Remaining", "Timer Remaining", SensorDeviceClass.DURATION, UnitOfTime.SECONDS]]
 
 def setup_platform(
     hass: HomeAssistant,
